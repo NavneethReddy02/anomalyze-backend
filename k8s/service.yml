@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: security-agent-service
+spec:
+  selector:
+    app: security-agent
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8000 # Exposes the container's port 8000 on the service's port 80

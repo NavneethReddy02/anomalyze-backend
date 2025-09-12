@@ -1,0 +1,14 @@
+id: detect-x-powered-by
+info:
+  name: X-Powered-By Header
+  author: you
+  severity: info
+requests:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers:
+      - type: word
+        part: header
+        words: ["X-Powered-By"]
+

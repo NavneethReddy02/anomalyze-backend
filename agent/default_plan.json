@@ -1,0 +1,28 @@
+[
+    {
+        "type": "BROWSER_CRAWL",
+        "reason": "Default Plan: Initial discovery crawl."
+    },
+    {
+        "type": "INTERACTIVE_FUZZ",
+        "target": "TARGET_URL_PLACEHOLDER",
+        "reason": "Default Plan: Performing interactive fuzzing on discovered forms."
+    },
+    {
+        "type": "RUN_XSS_AGENT",
+        "target": "TARGET_URL_PLACEHOLDER",
+        "reason": "Default Plan: Running specialist XSS Hunter."
+    },
+    {
+        "type": "ACTIVE_SCAN",
+        "reason": "Default Plan: Performing a full ZAP active scan."
+    },
+    {
+        "type": "RUN_NUCLEI",
+        "reason": "Default Plan: Running baseline Nuclei templates."
+    },
+    {
+        "type": "FINISH",
+        "reason": "Default Plan: Scan complete."
+    }
+]

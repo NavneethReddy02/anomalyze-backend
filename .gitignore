@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+
+# Environment variables
+
+.env.*
+
+# Logs and Reports
+logs/
+reports/
+
+# IDE files
+.idea/
+.vscode/
+
+# OS-specific
+.DS_Store
+Thumbs.db

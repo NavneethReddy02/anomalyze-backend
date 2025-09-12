@@ -1,0 +1,16 @@
+version: "3.8"
+services:
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    command: >
+      zap.sh -daemon -host 0.0.0.0 -port 8080 -config api.key=${ZAP_API_KEY} -config api.addrs.addr.name=.* -config api.addrs.addr.regex=true -config connection.timeoutInSecs=60
+    ports: [ "8090:8080" ]
+    environment:
+      - JAVA_OPTS=-Xmx1024m
+    volumes:
+      - ./logs:/zap/wrk
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -s --header 'X-ZAP-API-Key: ${ZAP_API_KEY}' http://localhost:8080 || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 40

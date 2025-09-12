@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: security-agent-deployment
+  labels:
+    app: security-agent
+spec:
+  replicas: 2 # Runs two instances for basic high availability
+  selector:
+    matchLabels:
+      app: security-agent
+  template:
+    metadata:
+      labels:
+        app: security-agent
+    spec:
+      containers:
+      - name: security-agent
+        # IMPORTANT: Replace this with your actual image path
+        image: ghcr.io/YOUR_USERNAME/YOUR_REPO:latest
+        ports:
+        - containerPort: 8000 # Assuming your app runs on port 8000
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              # This assumes you will create a Kubernetes secret named 'agent-secrets'
+              # with a key called 'database-url'
+              name: agent-secrets
+              key: database-url
