@@ -5,16 +5,18 @@ import time
 from datetime import datetime
 from pydantic import ValidationError
 from agent.adapters.zap_client import ZAPClient
+from agent.adapters.defectdojo_adapter import upload_scan_results
 from agent.adapters.playwright_driver import BrowserDriver
 from agent.adapters.nuclei_runner import NucleiRunner
 from agent.adapters.tech_scanner import TechScanner
 from agent.adapters.vulnerability_verifier import VulnerabilityVerifier
 from agent.agents.xss_hunter import XSSHunter
-from agent.agents.interactive_fuzzer import VisionFuzzer, SemanticFuzzer
-from agent.agents.api_sentinel import APISentinel
+from agent.agents.interactive_fuzzer import VisionFuzzer
+from agent.agents.semantic_fuzzer import SemanticFuzzer
+# Authentication and IDOR testing removed
 from agent.reporting.report_generator import write_markdown, write_json
 from agent.models import Decision
-from agent.triage import format_alerts_for_llm, triage_alerts_with_llm
+from agent.triage import format_alerts_for_llm, triage_alerts_with_llm, parse_llm_response_resilient
 from agent.types import VerificationResult, FuzzingResult
 from agent.database import SessionLocal
 from agent import models
@@ -26,13 +28,21 @@ class Orchestrator:
         self.s = settings
         self.zap = ZAPClient(self.s.zap_host, self.s.zap_port, self.s.zap_api_key)
         self.nuclei = NucleiRunner()
-        self.nuclei.update_templates()  # Update templates at startup
+        # Update templates if enabled in configuration
+        if self.s.nuclei_update_templates:
+            try:
+                self.nuclei.update_templates()
+            except Exception as e:
+                log.warning(f"Template update failed, continuing with existing templates: {e}")
+        else:
+            log.info("Skipping Nuclei template update (disabled in configuration)")
         self.tech_scanner = TechScanner()
         self.verifier = VulnerabilityVerifier()
         self.xss_hunter = XSSHunter()
         self.vision_fuzzer = VisionFuzzer()
-        self.semantic_fuzzer = SemanticFuzzer()
-        self.api_sentinel = APISentinel()
+        self.driver = BrowserDriver(settings=self.s, proxy_host=self.s.zap_host, proxy_port=self.s.zap_port, headful=self.s.headful)
+        self.semantic_fuzzer = SemanticFuzzer(self.driver)
+        # Authentication and IDOR testing removed
         self.zap_ready = self._check_zap_availability()
 
         if not self.zap_ready:
@@ -85,76 +95,90 @@ class Orchestrator:
         db.commit()
         db.refresh(scan_entry)
 
-        # The ZAP client now manages the entire authenticated scan process.
+        # Run unauthenticated scan process
         fuzzing_results = []
-        idor_results = []
+        idor_results = []  # authentication/IDOR removed - keep placeholder
+
+        run_fuzzer = True
         
-        # Check if we have multi-user credentials for IDOR testing
-        if self.s.app_user_a_username and self.s.app_user_a_password and self.s.app_user_b_username and self.s.app_user_b_password:
-            log.info("Multi-user credentials detected. Running Access Control Sentinel for IDOR testing...")
-            async with BrowserDriver(self.s.zap_host, self.s.zap_port, self.s.headful) as driver:
-                idor_results = await self.api_sentinel.run(self.s, driver)
-                if idor_results:
-                    log.critical(f"🔥 Access Control Sentinel found {len(idor_results)} IDOR vulnerabilities!")
-                else:
-                    log.info("Access Control Sentinel completed, no IDOR vulnerabilities confirmed.")
-        
-        if self.s.app_username and self.s.app_password:
-            self.zap.setup_scan(
-                str(self.s.target_url),
-                str(self.s.target_url), # Assuming target is the login page
-                self.s.app_login_success_regex,
-                self.s.app_username,
-                self.s.app_password
-            )
-            # Use the powerful Ajax Spider for authenticated crawling
-            self.zap.run_ajax_spider(str(self.s.target_url))
+        log.info("Starting unauthenticated scan workflow...")
+        async with self.driver as driver:
+            # Step 1: Initial navigation
+            reached = await driver._goto_with_retries(str(self.s.target_url))
+            if not reached:
+                log.warning("Primary page not reached. Skipping SemanticFuzzer and continuing with passive/active scans.")
+                run_fuzzer = False
             
-            # Execute INTERACTIVE_FUZZ step with our new SemanticFuzzer (authenticated)
-            log.info("Executing: INTERACTIVE_FUZZ - Authenticated: Performing interactive fuzzing on discovered forms.")
-            async with BrowserDriver(self.s.zap_host, self.s.zap_port, self.s.headful) as driver:
-                # Login first
-                await driver.login(
-                    str(self.s.target_url),
-                    self.s.app_username,
-                    self.s.app_password,
-                    self.s.app_login_user_selector,
-                    self.s.app_login_pass_selector,
-                    self.s.app_login_submit_selector
-                )
-                fuzzing_results = await self.semantic_fuzzer.run(str(self.s.target_url), driver)
-                if fuzzing_results:
-                    log.info(f"SemanticFuzzer found {len(fuzzing_results)} vulnerabilities!")
-                else:
-                    log.info("SemanticFuzzer completed, no vulnerabilities confirmed.")
-        else:
-            log.info("No credentials provided, proceeding with an unauthenticated scan.")
-            # Unauthenticated: Use Playwright crawl + traditional spider
-            fuzzing_results = []
-            async with BrowserDriver(self.s.zap_host, self.s.zap_port, self.s.headful) as driver:
+            # Step 2: Crawl if navigation succeeded
+            if run_fuzzer:
                 await driver.crawl(str(self.s.target_url), self.s.max_depth, self.s.max_pages)
                 
-                # Execute INTERACTIVE_FUZZ step with our new SemanticFuzzer
-                log.info("Executing: INTERACTIVE_FUZZ - Baseline: Performing interactive fuzzing on discovered forms.")
+                # Step 3: Semantic fuzzing
+                log.info("Executing semantic fuzzing on discovered forms...")
                 fuzzing_results = await self.semantic_fuzzer.run(str(self.s.target_url), driver)
                 if fuzzing_results:
                     log.info(f"SemanticFuzzer found {len(fuzzing_results)} vulnerabilities!")
                 else:
                     log.info("SemanticFuzzer completed, no vulnerabilities confirmed.")
-                    
-            # Traditional ZAP spider can still be useful here
-            self.zap.zap.spider.scan(str(self.s.target_url))
+            else:
+                fuzzing_results = []
+                idor_results = []  # authentication/IDOR removed - keep placeholder
 
-        # The active scan will be authenticated if setup_scan was called
-        if self.s.app_username and self.s.app_password:
-            self.zap.run_active_scan()
-        else:
-            # Unauthenticated active scan
-            self.zap.zap.ascan.scan(str(self.s.target_url))
-            while int(self.zap.zap.ascan.status()) < 100:
-                log.info(f"Active scan progress: {self.zap.zap.ascan.status()}%")
-                time.sleep(10)
-            log.info("Active scan complete.")
+                
+        # Step 4: Traditional ZAP spider
+        self.zap.zap.spider.scan(str(self.s.target_url))
+
+        # --- Run Specialist XSS Hunter (Arjun + Dalfox) ---
+        log.info("Running specialist XSS Hunter workflow...")
+        dalfox_report_path = self.xss_hunter.run(str(self.s.target_url))
+        if dalfox_report_path:
+            log.info("Uploading Dalfox scan results from XSS Hunter to DefectDojo...")
+            product_name = self.s.target_url.host or "Unknown Host"
+            upload_scan_results(
+                product_name=product_name,
+                engagement_name=f"Scan of {self.s.target_url}",
+                scanner_name="dalfox scan",
+                report_file_path=dalfox_report_path,
+                settings=self.s
+            )
+
+        # Run unauthenticated active scan
+        self.zap.zap.ascan.scan(str(self.s.target_url))
+        while int(self.zap.zap.ascan.status()) < 100:
+            log.info(f"Active scan progress: {self.zap.zap.ascan.status()}%")
+            time.sleep(10)
+        log.info("Active scan complete.")
+
+        # Generate and upload ZAP report
+        from pathlib import Path
+        Path("logs").mkdir(exist_ok=True)
+        zap_report_path = "logs/zap_report.xml"
+        zap_report_path = self.zap.save_report(zap_report_path, "XML")
+        if zap_report_path:
+            log.info("Uploading ZAP scan results to DefectDojo...")
+            product_name = self.s.target_url.host or "Unknown Host"
+            upload_scan_results(
+                product_name=product_name,
+                engagement_name=f"Scan of {self.s.target_url}",
+                scanner_name="ZAP Scan",
+                report_file_path=zap_report_path,
+                settings=self.s
+            )
+
+        # Run Nuclei scan and upload results
+        log.info("Running Nuclei scan...")
+        nuclei_results = self.nuclei.run(str(self.s.target_url))
+        nuclei_output_path = "logs/nuclei.json"
+        if Path(nuclei_output_path).exists():
+            log.info("Uploading Nuclei scan results to DefectDojo...")
+            product_name = self.s.target_url.host or "Unknown Host"
+            upload_scan_results(
+                product_name=product_name,
+                engagement_name=f"Scan of {self.s.target_url}",
+                scanner_name="Nuclei Scan",
+                report_file_path=nuclei_output_path,
+                settings=self.s
+            )
 
         # --- Reporting Stage ---
         log.info("All scans complete. Collecting and triaging results...")
@@ -201,7 +225,8 @@ class Orchestrator:
             )
             verification_user_prompt = f"--- TRIAGE ANALYSIS ---\n{triaged_summary}"
             verification_plan_str = triage_alerts_with_llm(verification_user_prompt, verification_system_prompt)
-            verification_plan = [Decision.model_validate(item) for item in json.loads(verification_plan_str)]
+            decisions_data = parse_llm_response_resilient(verification_plan_str)
+            verification_plan = [Decision.model_validate(item) for item in decisions_data]
             for decision in verification_plan:
                 if decision.type == "VERIFY_SQLI" and hasattr(decision, 'target'):
                     result = await self.verifier.verify_time_based_sqli(str(decision.target))
@@ -221,18 +246,12 @@ class Orchestrator:
         except Exception as e:
             log.info(f"Could not generate or execute a verification plan: {e}")
 
-        # Initialize results
-        xss_findings, nuclei_results = [], []
-        
-        # Combine fuzzing results with IDOR results
-        all_fuzzing_results = fuzzing_results + idor_results
-        
         # Add fuzzing results to database
-        for result in all_fuzzing_results:
+        for result in fuzzing_results:
             vuln = models.Vulnerability(
-                name=result.get('finding', 'Fuzzing Result'),
-                description=result.get('description', ''),
-                severity=result.get('severity', 'Medium'),
+                name=getattr(result, "reason", "Fuzzing Result"),
+                description=(result.test_case.get("description", "") if getattr(result, "test_case", None) else ""),
+                severity=("High" if getattr(result, "is_vulnerable", False) else "Info"),
                 scan_id=scan_entry.id
             )
             db.add(vuln)
@@ -244,6 +263,7 @@ class Orchestrator:
         mdf = write_markdown(scan_entry.id)
         jsf = write_json(scan_entry.id)
         log.info("Reports written successfully.")
+
         
         # Close database session
         db.close()

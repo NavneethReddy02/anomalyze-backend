@@ -160,11 +160,18 @@ class OllamaClient:
             JSON string containing the generated test cases
         """
         try:
-            # Prepare the request payload for text-only generation
+            # Prepare the request payload for JSON generation
             payload = {
-                "model": "llama2:latest",  # Use a text model for this task
+                "model": "llama3:latest",  # Use available model
                 "prompt": f"{system_prompt}\n\n{user_prompt}",
-                "stream": False
+                "format": "json",  # Request JSON output if model supports it
+                "stream": False,
+                "options": {
+                    "temperature": 0.1,
+                    "top_p": 0.9,
+                    "repeat_penalty": 1.05,
+                    "stop": ["```", "```json", "```javascript"]  # Prevent markdown code blocks
+                }
             }
             
             # Send request to Ollama

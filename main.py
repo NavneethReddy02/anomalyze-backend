@@ -1,6 +1,7 @@
 import asyncio, logging
 import socket
 import typer
+from typing import Optional
 from pydantic import HttpUrl
 from rich import print
 from rich.console import Console
@@ -9,6 +10,8 @@ from rich.text import Text
 from agent.logger import setup_logging
 from agent.config import load_settings
 from agent.adapters.zap_client import ZAPClient
+from agent.database import Base, engine
+from agent import models
 
 console = Console()
 app = typer.Typer()
@@ -22,16 +25,26 @@ def callback():
 
 @app.command()
 def scan(
-    url: str = typer.Argument(..., help="The target URL to scan."),
+    url: Optional[str] = typer.Argument(None, help="The target URL to scan. Overrides TARGET_URL in .env file."),
     config: str = typer.Option(None, help="Optional YAML config path."),
     headful: bool = typer.Option(None, help="Run the browser in headful mode."),
     max_depth: int = typer.Option(None, help="Max crawl depth."),
     max_pages: int = typer.Option(None, help="Max pages to crawl.")
 ):
-    """Run the full browser->ZAP->Nuclei pipeline for the target URL."""
+    """
+    Runs a comprehensive security scan against a target URL.
+    """
     setup_logging()
-    s = load_settings(config, url_override=HttpUrl(url) if url else None, headful_override=headful, max_depth_override=max_depth, max_pages_override=max_pages)
-    logging.getLogger(__name__).info(f"Starting scan for {s.target_url} | headful={s.headful}")
+    logger = logging.getLogger(__name__)
+
+    # Load settings, applying the command-line override only if 'url' is provided
+    url_to_load = HttpUrl(url) if url else None
+    s = load_settings(config, url_override=url_to_load, headful_override=headful, max_depth_override=max_depth, max_pages_override=max_pages)
+
+    # Log the final, effective settings once
+    logger.info("Starting scan with effective settings:")
+    logger.info(s.model_dump_json(indent=2))
+
     from agent.orchestrator import Orchestrator
     orch = Orchestrator(s)
     asyncio.run(orch.run())
@@ -130,6 +143,16 @@ def doctor():
     """)
 
     console.print(Panel(tips, title="🔧 Help", border_style="blue"))
+
+@app.command()
+def init_db():
+    """
+    Creates all the necessary database tables based on the SQLAlchemy models.
+    """
+    print("Creating database tables...")
+    # The import of models is necessary so that Base.metadata knows about them
+    Base.metadata.create_all(bind=engine)
+    print("Database tables created successfully.")
 
 if __name__ == "__main__":
     app()

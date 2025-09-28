@@ -51,7 +51,7 @@ class ZAPClient:
         scan_id = self.zap.ajaxSpider.scan_as_user(self.context_id, self.user_id, target_url)
         
         timeout = time.time() + (timeout_mins * 60)
-        while self.zap.ajaxSpider.status == 'running':
+        while self.zap.ajaxSpider.status() == 'running':
             if time.time() > timeout:
                 log.warning("Ajax Spider timed out.")
                 break
@@ -61,7 +61,7 @@ class ZAPClient:
     def run_active_scan(self):
         """Runs a context-aware, authenticated active scan."""
         log.info("Starting authenticated active scan...")
-        scan_id = self.zap.ascan.scan_as_user(contextid=self.context_id, userid=self.user_id)
+        scan_id = self.zap.ascan.scan_as_user(contextid=self.context_id, userid=self.user_id, url=None)
         while int(self.zap.ascan.status(scan_id)) < 100:
             log.info(f"Active scan progress: {self.zap.ascan.status(scan_id)}%")
             time.sleep(10)
@@ -69,3 +69,24 @@ class ZAPClient:
     
     def get_alerts(self):
         return self.zap.core.alerts()
+    
+    def save_report(self, report_path: str, report_format: str = "XML"):
+        """Saves a ZAP report to the specified path."""
+        try:
+            if report_format.upper() == "JSON":
+                report_data = self.zap.core.jsonreport()
+            elif report_format.upper() == "XML":
+                report_data = self.zap.core.xmlreport()
+            elif report_format.upper() == "HTML":
+                report_data = self.zap.core.htmlreport()
+            else:
+                log.error(f"Unsupported report format: {report_format}")
+                return None
+                
+            with open(report_path, 'w', encoding='utf-8') as f:
+                f.write(report_data)
+            log.info(f"ZAP {report_format} report saved to: {report_path}")
+            return report_path
+        except Exception as e:
+            log.error(f"Failed to save ZAP report: {e}")
+            return None

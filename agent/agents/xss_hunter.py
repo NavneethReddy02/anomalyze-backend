@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path
+from typing import Optional
 from agent.adapters.arjun_runner import ArjunRunner
 from agent.adapters.dalfox_runner import DalfoxRunner
 
@@ -10,10 +11,10 @@ class XSSHunter:
         self.arjun = ArjunRunner()
         self.dalfox = DalfoxRunner()
 
-    def run(self, target_url: str) -> list[dict]:
+    def run(self, target_url: str) -> Optional[str]:
         """
         Executes the full, multi-stage XSS hunting workflow.
-        Returns a list of XSS findings from Dalfox.
+        Returns the file path to the Dalfox JSON report.
         """
         log.info(f"Executing specialist XSS Hunter workflow for: {target_url}")
 
@@ -22,21 +23,19 @@ class XSSHunter:
         
         if not urls_to_scan:
             log.warning("Arjun found no URLs to scan. Aborting XSS hunt.")
-            return []
+            return None
 
         # STAGE 2: Targeted Fuzzing with Specialist Scanner
-        # Write the discovered URLs to a temporary file for Dalfox to consume
         targets_file = Path("logs/xss_targets.txt")
+        targets_file.parent.mkdir(exist_ok=True)
         targets_file.write_text("\n".join(urls_to_scan))
         
-        dalfox_findings = self.dalfox.scan(str(targets_file), is_file=True)
+        # This now returns a file path instead of a list
+        dalfox_report_path = self.dalfox.scan(str(targets_file), is_file=True)
 
-        if not dalfox_findings:
+        if not dalfox_report_path:
             log.info("XSS Hunter completed, no potential vulnerabilities found by Dalfox.")
-            return []
+            return None
 
-        # STAGE 3: LLM Analysis & Verification (Future Work)
-        # For now, we return all Dalfox findings directly.
-        log.info(f"XSS Hunter finished. Found {len(dalfox_findings)} potential findings.")
-        
-        return dalfox_findings
+        log.info(f"XSS Hunter finished. Dalfox report saved to {dalfox_report_path}")
+        return dalfox_report_path

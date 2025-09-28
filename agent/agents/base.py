@@ -1,5 +1,6 @@
 from __future__ import annotations
-from typing import Protocol, Any, Dict, List, TypedDict
+from typing import Protocol, Any, Dict, List
+from typing_extensions import TypedDict
 
 class StageResult(TypedDict, total=False):
     name: str

@@ -1,11 +1,14 @@
 import logging
 import json
+import re
 from typing import List
 from pathlib import Path
 from pydantic import ValidationError
 from agent.adapters.playwright_driver import BrowserDriver
 from agent.adapters.ollama_client import OllamaClient
 from agent.types import FuzzingResult
+from playwright.async_api import Page
+from agent.types import TestCase
 
 log = logging.getLogger("vision_fuzzer")
 
@@ -68,136 +71,155 @@ class VisionFuzzer:
             log.error(f"An unexpected error occurred during vision fuzzing: {e}")
             return []
 
-
-class SemanticFuzzer:
-    def __init__(self):
-        self.ollama = OllamaClient()
-
-    async def run(self, target_url: str, driver: BrowserDriver) -> List[FuzzingResult]:
-        """
-        Implements semantic fuzzing using LLM to generate comprehensive test cases
-        for advanced client-side vulnerabilities including XSS, CSTI, Prototype Pollution, and Open Redirects.
-        """
-        log = logging.getLogger("semantic_fuzzer")
-        log.info(f"Starting semantic fuzzing on {target_url}")
-        await driver._page.goto(target_url, wait_until="networkidle")
-
+    async def scan(self, page: Page):
+        """Robust semantic fuzzing with retry logic for LLM validation."""
+        log.info(f"Starting semantic fuzzing on {page.url}")
+        
         try:
-            # Get the page HTML content
-            html_content = await driver._page.content()
+            # Step 1: Discover all valid, interactable elements and their selectors
+            selectors = 'button, input:not([type="hidden"]), textarea, a[href]'
+            elements = await page.query_selector_all(selectors)
             
-            # Generate comprehensive test cases using the advanced system prompt
-            system_prompt = (
-                "You are an expert XSS penetration tester. Your sole task is to create a series of interactive security tests in a specific JSON format. "
-                "Analyze the user-provided HTML to find all interesting input fields and create a test case for each.\n\n"
-                "Your response MUST be ONLY a valid JSON array, where each element is a `FuzzTestCase` object. "
-                "A `FuzzTestCase` has a `description` (string) and `actions` (a list of `PlaywrightAction` objects). "
-                "The available actions for `PlaywrightAction` are: 'type', 'click', 'wait_for_selector', 'wait_for_event'.\n\n"
-                "Here is a perfect example of the required format:\n"
-                "```json\n"
-                "[\n"
-                "  {\n"
-                '    "description": "Test the \'Full Name\' input for a basic image-based XSS.",\n'
-                '    "actions": [\n'
-                '      { "action": "type", "selector": "input#fullName", "payload": "<img src=x onerror=alert(\'xss1\')>" },\n'
-                '      { "action": "wait_for_event", "event": "alert" }\n'
-                "    ]\n"
-                "  }\n"
-                "]\n"
-                "```\n\n"
-                "If no interesting inputs are found, you MUST return an empty array: `[]`. Do not include any other text or markdown outside of the JSON array."
+            allowed_selectors = []
+            for element in elements:
+                # Create a list of potential selectors for each element
+                element_id = await element.get_attribute("id")
+                if element_id:
+                    allowed_selectors.append(f"#{element_id}")
+                name = await element.get_attribute("name")
+                if name:
+                    allowed_selectors.append(f"[name='{name}']")
+                placeholder = await element.get_attribute("placeholder")
+                if placeholder:
+                    allowed_selectors.append(f"[placeholder='{placeholder}']")
+                type_attr = await element.get_attribute("type")
+                if type_attr:
+                    allowed_selectors.append(f"[type='{type_attr}']")
+            
+            allowed_selectors = sorted(list(set(allowed_selectors)))  # Remove duplicates
+
+            if not allowed_selectors:
+                log.info("No interactable elements with usable selectors found for semantic fuzzing.")
+                return
+
+            # Step 2: Build a highly constrained prompt for the LLM
+            element_context = "\n".join(allowed_selectors)
+            prompt = (
+                f"You are a security testing assistant. Analyze the interactable elements provided and generate a JSON array of security test cases.\n"
+                f"Allowed Selectors:\n```\n{element_context}\n```\n\n"
+                f"You MUST use selectors from the 'Allowed Selectors' list. Do not invent new selectors. "
+                f"Each action object MUST have an 'action' key with one of these exact string values: 'type', 'click'. "
+                f"Respond with ONLY the raw JSON array, without any conversational text or markdown formatting."
             )
             
-            # Truncate HTML content to avoid timeout issues
-            max_html_length = 50000  # 50KB limit
-            if len(html_content) > max_html_length:
-                html_content = html_content[:max_html_length] + "\n\n[HTML content truncated for performance]"
+            # Step 3: Call LLM and parse the response (with robust parsing)
+            llm_response = await self.ollama.generate_fuzz_test_cases(prompt, "")
             
-            user_prompt = f"Return ONLY a JSON array of security test cases for these input fields in the HTML:\n\n{html_content}\n\nJSON:"
-            
-            # Get test cases from LLM
-            test_cases_json = await self.ollama.generate_fuzz_test_cases(user_prompt, system_prompt)
-            
-            log.info(f"LLM Response: {test_cases_json[:200]}...")  # Log first 200 chars
-            
-            if not test_cases_json:
-                log.info("No test cases generated by LLM.")
-                return []
-            
-            # Parse the JSON response
-            try:
-                # Try to extract JSON from the response if it's embedded in text
-                json_start = test_cases_json.find('[')
-                json_end = test_cases_json.rfind(']') + 1
-                
-                if json_start != -1 and json_end != -1:
-                    json_str = test_cases_json[json_start:json_end]
-                    test_cases_data = json.loads(json_str)
-                else:
-                    # Try parsing the entire response
-                    test_cases_data = json.loads(test_cases_json)
-                
-                # If we got a single object instead of an array, wrap it
-                if isinstance(test_cases_data, dict):
-                    test_cases_data = [test_cases_data]
-                
-                if not isinstance(test_cases_data, list):
-                    log.error("LLM response is not a list of test cases")
-                    return []
-                
-                # Validate and convert to FuzzTestCase objects
-                from agent.types import FuzzTestCase
-                test_cases = []
-                for test_case_data in test_cases_data:
-                    try:
-                        test_case = FuzzTestCase.model_validate(test_case_data)
-                        test_cases.append(test_case)
-                    except ValidationError as e:
-                        log.warning(f"Skipping invalid test case: {e}")
-                        continue
-                
-                if not test_cases:
-                    log.info("No valid test cases after validation.")
-                    return []
-                
-                log.info(f"Generated {len(test_cases)} valid test cases")
-                
-                # Execute the test cases
-                confirmed_findings = []
-                for i, test_case in enumerate(test_cases):
-                    log.info(f"Executing test case {i+1}/{len(test_cases)}: {test_case.description}")
+            test_cases = []
+            for attempt in range(3):  # Allow up to 3 retries
+                try:
+                    # Resilient JSON parsing
+                    json_match = re.search(r"```json\n(.*?)\n```", llm_response, re.DOTALL)
+                    json_text = json_match.group(1) if json_match else llm_response
+                    json_start = json_text.find('[')
+                    json_end = json_text.rfind(']') + 1
+                    if json_start != -1:
+                        json_text = json_text[json_start:json_end]
+
+                    test_cases_data = json.loads(json_text)
                     
-                    try:
-                        is_vulnerable = await driver.execute_fuzz_test_case(test_case)
-                        
-                        if is_vulnerable:
-                            log.critical(f"VULNERABILITY CONFIRMED by Semantic Fuzzer at {target_url}")
-                            confirmed_findings.append(
-                                FuzzingResult(
-                                    is_vulnerable=True,
-                                    target=target_url,
-                                    reason=f"Semantic fuzzing test confirmed vulnerability: {test_case.description}",
-                                    poc_actions=test_case.actions,
-                                )
-                            )
-                        else:
-                            log.info(f"Test case {i+1} completed, no vulnerability confirmed.")
+                    # Validation Step
+                    valid_test_cases = []
+                    validation_errors = []
+                    for i, case_data in enumerate(test_cases_data):
+                        try:
+                            # Validate the test case structure
+                            if not isinstance(case_data, dict):
+                                raise ValueError("Test case must be a dictionary")
                             
-                    except Exception as e:
-                        log.error(f"Error executing test case {i+1}: {e}")
-                        continue
+                            # Check required fields
+                            if not case_data.get("description"):
+                                raise ValueError("Test case must have a description")
+                            if not case_data.get("actions"):
+                                raise ValueError("Test case must have actions")
+                            
+                            # Check if all selectors are in the allowed list
+                            for action in case_data.get("actions", []):
+                                if action.get("selector") and action.get("selector") not in allowed_selectors:
+                                    raise ValueError(f"selector not allowed: {action.get('selector')}")
+                            
+                            valid_test_cases.append(case_data)
+                        except (ValidationError, ValueError) as e:
+                            validation_errors.append(f"#{i+1}: {e}")
+
+                    if not validation_errors:
+                        test_cases = valid_test_cases
+                        log.info(f"LLM generated {len(test_cases)} valid test cases.")
+                        break  # Exit the retry loop on success
+                    else:
+                        error_str = ". ".join(validation_errors)
+                        log.warning(f"Validation failed (attempt {attempt + 1}/3): [{error_str}]. Allowed: {', '.join(allowed_selectors)}")
                 
-                if confirmed_findings:
-                    log.critical(f"Semantic Fuzzer found {len(confirmed_findings)} vulnerabilities!")
-                else:
-                    log.info("Semantic fuzzing completed, no vulnerabilities confirmed.")
-                
-                return confirmed_findings
-                
-            except json.JSONDecodeError as e:
-                log.error(f"Failed to parse JSON from LLM: {e}")
-                return []
-                
+                except json.JSONDecodeError as e:
+                    log.error(f"Failed to parse JSON from LLM (attempt {attempt + 1}/3): {e}")
+
+            if not test_cases:
+                 log.error("LLM failed to generate valid test cases after 3 attempts.")
+                 return
+
+            # Execute test cases
+            for i, test_case in enumerate(test_cases, 1):
+                log.info(f"Executing test case {i}/{len(test_cases)}: {test_case.get('description', 'Unknown')}")
+                try:
+                    # Execute the test case using the page
+                    for action in test_case.get("actions", []):
+                        action_type = action.get("action")
+                        selector = action.get("selector")
+                        value = action.get("value", "")
+                        
+                        if action_type == "type":
+                            # CRITICAL FIX: Check if the element is editable before trying to fill it
+                            element = page.locator(selector)
+                            try:
+                                is_editable = await element.is_editable()
+                                if not is_editable:
+                                    log.warning(f"Selector '{selector}' is not editable. Skipping 'type' action.")
+                                    continue
+                            except Exception as e:
+                                log.warning(f"Could not check editability for selector '{selector}': {e}. Skipping 'type' action.")
+                                continue
+                            await element.fill(value or "test")
+                        elif action_type == "click":
+                            await page.click(selector)
+                        elif action_type == "wait_for_selector":
+                            await page.wait_for_selector(selector, timeout=5000)
+                        elif action_type == "wait_for_event":
+                            if action.get("event") == "alert":
+                                try:
+                                    timeout = action.get("timeout", 5000)
+                                    await page.wait_for_event("dialog", timeout=timeout / 1000.0)
+                                    log.critical(f"VULNERABILITY CONFIRMED: Alert dialog appeared during test case {i}")
+                                    return True
+                                except Exception:
+                                    pass
+                except Exception as e:
+                    log.warning(f"Could not execute action '{action_type}' on selector '{selector}': {e}")
+                    continue
+
         except Exception as e:
-            log.error(f"An unexpected error occurred during semantic fuzzing: {e}")
-            return []
+            log.error(f"An unexpected error occurred during semantic fuzzing: {e}", exc_info=True)
+
+
+from agent.agents.semantic_fuzzer import SemanticFuzzer
+from agent.types import FuzzingResult
+from typing import List
+
+class LegacySemanticFuzzer:
+    """Deprecated: Use SemanticFuzzer from semantic_fuzzer.py instead."""
+    def __init__(self, driver: BrowserDriver):
+        self.fuzzer = SemanticFuzzer(driver)
+
+    async def run(self, target_url: str, driver: BrowserDriver) -> List[FuzzingResult]:
+        """Deprecated: Delegates to the new SemanticFuzzer implementation."""
+        log.warning("LegacySemanticFuzzer is deprecated. Use SemanticFuzzer from semantic_fuzzer.py instead.")
+        return await self.fuzzer.run(target_url)

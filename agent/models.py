@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Extra
 from sqlalchemy import Column, Integer, String, ForeignKey, DateTime
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -22,6 +22,9 @@ class Decision(BaseModel):
     type: ActionType
     reason: str
     target: Optional[str] = None  # Optional target URL for verification actions
+    
+    class Config:
+        extra = "ignore"  # Ignore extra fields from LLM output
 
 class ScanResult(Base):
     __tablename__ = "scan_results"

@@ -1,6 +1,9 @@
 import json
 import logging
+import re
 from openai import OpenAI
+from pydantic import ValidationError
+from agent.models import Decision
 
 log = logging.getLogger("triage")
 
@@ -10,12 +13,13 @@ def format_alerts_for_llm(alerts: list[dict], target_url: str) -> str:
         return "No alerts to process."
 
     prompt = (
-        "You are a security analyst AI. Your sole task is to triage ZAP alerts into a specific JSON format.\n"
-        f"The target is {target_url}.\n"
-        "Analyze the alerts and provide a summary and identify verifiable findings (e.g., 'SQL Injection').\n"
-        "Your response MUST be ONLY a valid JSON object with two keys: 'summary' (a brief text overview) and 'verifiable_findings' (a list of objects).\n"
-        "Each object in 'verifiable_findings' must have 'type' and 'target' keys. Example: `{'type': 'Time-Based SQL Injection', 'target': 'https://example.com/login.php'}`.\n"
-        "**Crucially, if no findings are verifiable, the 'verifiable_findings' list MUST be an empty array: `[]`. Do not add conversational text or markdown.**\n\n"
+        "You are a security triage assistant. Analyze the following JSON array of vulnerability alerts. "
+        "Your task is to decide on the next action for each alert. "
+        "You MUST respond with ONLY a valid JSON array of 'Decision' objects. "
+        "Do not include any introductory text, explanations, or markdown formatting. "
+        "The JSON should conform to this structure: "
+        "[{\"action\": \"ACCEPT\" | \"REJECT\" | \"INVESTIGATE\", \"reason\": \"A brief justification for your decision.\"}]\n\n"
+        f"Target URL: {target_url}\n\n"
         "--- RAW ALERTS ---\n"
     )
     prompt += json.dumps(alerts, indent=2)
@@ -38,3 +42,42 @@ def triage_alerts_with_llm(user_prompt: str, system_prompt: str) -> str:
     except Exception as e:
         log.error(f"Error during local LLM call: {e}")
         return '{"summary": "An error occurred while contacting the local LLM.", "verifiable_findings": []}'
+
+def parse_llm_response_resilient(llm_response: str) -> list:
+    """
+    Robustly parses an LLM's string output to extract a list of valid Pydantic models.
+    Handles markdown code fences and Pydantic validation errors.
+    """
+    if not isinstance(llm_response, str):
+        return []
+
+    # 1. Extract content from markdown code fence if present
+    match = re.search(r"```json\n(.*?)\n```", llm_response, re.DOTALL)
+    if match:
+        json_str = match.group(1)
+    else:
+        # Fallback for raw JSON output
+        json_str = llm_response
+
+    # 2. Try to load the JSON data
+    try:
+        data = json.loads(json_str)
+    except json.JSONDecodeError:
+        log.error(f"Triage JSON parsing failed. Raw response: {llm_response[:500]}...")
+        return []
+
+    if not isinstance(data, list):
+        log.warning("LLM triage output was not a list.")
+        return []
+
+    # 3. Validate each item with Pydantic, gracefully skipping invalid ones
+    validated_items = []
+    for item in data:
+        try:
+            validated_item = Decision.model_validate(item)
+            validated_items.append(validated_item)
+        except ValidationError as e:
+            log.error(f"Pydantic validation failed for item: {item}. Error: {e}")
+            continue  # Skip invalid item and continue processing
+
+    return validated_items

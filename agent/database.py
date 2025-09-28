@@ -1,10 +1,14 @@
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
-from .config import load_settings
+import os
+from dotenv import load_dotenv
 
-settings = load_settings()
-SQLALCHEMY_DATABASE_URL = settings.DATABASE_URL
+# Load environment variables
+load_dotenv()
+
+# Get database URL from environment
+SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:password@localhost/webagent")
 
 engine = create_engine(SQLALCHEMY_DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

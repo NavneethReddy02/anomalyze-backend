@@ -4,6 +4,7 @@ import os, yaml
 from dotenv import load_dotenv
 
 class Settings(BaseModel):
+    """Web-agent configuration settings for unauthenticated security scanning."""
     target_url: HttpUrl
     zap_host: str = "127.0.0.1"
     zap_port: int = 8080
@@ -12,22 +13,21 @@ class Settings(BaseModel):
     max_depth: int = 2
     max_pages: int = 10
     enforce_same_origin: bool = True
-    app_username: Optional[str] = None
-    app_password: Optional[str] = None
-    # Multi-user access control testing credentials
-    app_user_a_username: Optional[str] = None
-    app_user_a_password: Optional[str] = None
-    app_user_b_username: Optional[str] = None
-    app_user_b_password: Optional[str] = None
-    app_login_user_selector: str = 'input[name="username"]'  # Default value
-    app_login_pass_selector: str = 'input[name="password"]'
-    app_login_submit_selector: str = 'button[type="submit"]'
-    app_login_success_regex: str = '(?i)logout'
+    
+    
+    # Playwright navigation settings
+    playwright_nav_timeout_ms: int = 45000
+    playwright_wait_for: str = "domcontentloaded"  # options: domcontentloaded|load|networkidle
+    playwright_nav_retries: int = 2
+    playwright_retry_backoff_ms: int = 1500
     # Nuclei performance settings
     nuclei_concurrency: int = 50
     nuclei_rate_limit: int = 150
     nuclei_severity: str = "high,critical"  # Comma-separated list
+    nuclei_update_templates: bool = True  # Whether to update templates at startup
     DATABASE_URL: str
+    DEFECTDOJO_URL: str = "http://localhost:8080"
+    DEFECTDOJO_API_KEY: str
 
 def _to_bool(v, default=False):
     if v is None:
@@ -48,7 +48,7 @@ def load_settings(
             data = yaml.safe_load(f) or {}
 
     settings_obj = Settings(
-        target_url=os.getenv("TARGET_URL", data.get("target_url", "https://httpbin.org/")),
+        target_url=os.getenv("TARGET_URL", data.get("target_url", url_override or "https://httpbin.org/")),
         zap_host=os.getenv("ZAP_HOST", data.get("zap_host", "127.0.0.1")),
         zap_port=int(os.getenv("ZAP_PORT", data.get("zap_port", 8080))),
         zap_api_key=os.getenv("ZAP_API_KEY", data.get("zap_api_key", "devsecret")),
@@ -56,22 +56,14 @@ def load_settings(
         max_depth=int(os.getenv("MAX_DEPTH", data.get("max_depth", 2))),
         max_pages=int(os.getenv("MAX_PAGES", data.get("max_pages", 10))),
         enforce_same_origin=_to_bool(os.getenv("ENFORCE_SAME_ORIGIN", data.get("enforce_same_origin", True)), True),
-        app_username=os.getenv("APP_USERNAME", data.get("app_username")),
-        app_password=os.getenv("APP_PASSWORD", data.get("app_password")),
-        # Multi-user access control testing credentials
-        app_user_a_username=os.getenv("APP_USER_A_USERNAME", data.get("app_user_a_username")),
-        app_user_a_password=os.getenv("APP_USER_A_PASSWORD", data.get("app_user_a_password")),
-        app_user_b_username=os.getenv("APP_USER_B_USERNAME", data.get("app_user_b_username")),
-        app_user_b_password=os.getenv("APP_USER_B_PASSWORD", data.get("app_user_b_password")),
-        app_login_user_selector=os.getenv("APP_LOGIN_USER_SELECTOR", data.get("app_login_user_selector", 'input[name="username"]')),
-        app_login_pass_selector=os.getenv("APP_LOGIN_PASS_SELECTOR", data.get("app_login_pass_selector", 'input[name="password"]')),
-        app_login_submit_selector=os.getenv("APP_LOGIN_SUBMIT_SELECTOR", data.get("app_login_submit_selector", 'button[type="submit"]')),
-        app_login_success_regex=os.getenv("APP_LOGIN_SUCCESS_REGEX", data.get("app_login_success_regex", '(?i)logout')),
         # Nuclei performance settings
         nuclei_concurrency=int(os.getenv("NUCLEI_CONCURRENCY", data.get("nuclei_concurrency", 50))),
         nuclei_rate_limit=int(os.getenv("NUCLEI_RATE_LIMIT", data.get("nuclei_rate_limit", 150))),
         nuclei_severity=os.getenv("NUCLEI_SEVERITY", data.get("nuclei_severity", "high,critical")),
+        nuclei_update_templates=_to_bool(os.getenv("NUCLEI_UPDATE_TEMPLATES", data.get("nuclei_update_templates", True)), True),
         DATABASE_URL=os.getenv("DATABASE_URL", data.get("DATABASE_URL", "postgresql://user:password@localhost/webagent")),
+        DEFECTDOJO_URL=os.getenv("DEFECTDOJO_URL", data.get("DEFECTDOJO_URL", "http://localhost:8080")),
+        DEFECTDOJO_API_KEY=os.getenv("DEFECTDOJO_API_KEY", data.get("DEFECTDOJO_API_KEY", "")),
     )
 
     # --- Apply Overrides ---

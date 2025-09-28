@@ -1,11 +1,17 @@
 import logging
 import asyncio
-from typing import List, Optional
+import re
+from typing import Any, List, Optional, Dict, Union
 from urllib.parse import urljoin, urlparse
 from pathlib import Path
 from datetime import datetime
-from playwright.async_api import async_playwright
-from agent.types import PlaywrightAction
+from playwright.async_api import async_playwright, ElementHandle, Page
+
+# Default navigation settings
+DEFAULT_NAV_TIMEOUT_MS = 45000
+DEFAULT_WAIT_FOR = "domcontentloaded"  # domcontentloaded|load|networkidle
+DEFAULT_NAV_RETRIES = 2
+DEFAULT_BACKOFF_MS = 1500
 
 log = logging.getLogger("driver")
 
@@ -13,22 +19,78 @@ class BrowserDriver:
     """
     Playwright browser driver with proxy support and same-origin enforcement.
     """
-    def __init__(self, proxy_host: str, proxy_port: int, headful: bool = False, enable_proxy: bool = True, enforce_same_origin: bool = True):
+    def __init__(self, settings: Optional[Any] = None, proxy_host: str = "127.0.0.1", proxy_port: int = 8080, 
+                 headful: bool = False, enable_proxy: bool = True, enforce_same_origin: bool = True, 
+                 selector_timeout_ms: int = 8000):
+        self.s = settings  # may be None; we'll guard with _get()
         self.proxy_host = proxy_host
         self.proxy_port = proxy_port
         self.headful = headful
         self.enable_proxy = enable_proxy
         self.enforce_same_origin = enforce_same_origin
+        self.selector_timeout_ms = selector_timeout_ms
         self._context = None
         self._page = None
         self._browser = None
         self._playwright = None
+        self._fallback_used = set()  # Track which selectors needed fallback
+        self.log = logging.getLogger("driver")
+
+    def _get(self, name: str, default: Any) -> Any:
+        """Read from Settings if present, else default."""
+        if getattr(self, "s", None) is None:
+            return default
+        return getattr(self.s, name, default)
+
+    async def _goto_with_retries(self, url: str) -> bool:
+        """Navigate to URL with retries and fallback wait states."""
+        wait_prefs = [
+            self._get("playwright_wait_for", DEFAULT_WAIT_FOR),
+            "load", "domcontentloaded", "networkidle"
+        ]
+        nav_retries = int(self._get("playwright_nav_retries", DEFAULT_NAV_RETRIES))
+        timeout_ms = int(self._get("playwright_nav_timeout_ms", DEFAULT_NAV_TIMEOUT_MS))
+        backoff_s = float(self._get("playwright_retry_backoff_ms", DEFAULT_BACKOFF_MS)) / 1000.0
+
+        for attempt in range(nav_retries + 1):
+            for wait_until in wait_prefs:
+                try:
+                    await self._page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                    try:
+                        await self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    except Exception:
+                        pass
+                    return True
+                except Exception as e:
+                    self.log.warning(
+                        f"goto attempt {attempt+1}/{nav_retries+1} wait_until={wait_until} failed: {e}"
+                    )
+                    await asyncio.sleep(backoff_s)
+            await asyncio.sleep(backoff_s)
+        return False
+
+    async def navigate(self, url: str, depth: int = 0) -> bool:
+        """Public navigation API for orchestrator—returns True/False, never raises."""
+        if self._page is None:
+            self.log.error("navigate() called before page was created.")
+            return False
+        return await self._goto_with_retries(url)
+
+    async def _ensure_ready(self) -> bool:
+        """Ensure page is ready for DOM operations."""
+        if self._page is None or self._page.is_closed():
+            return False
+        try:
+            await self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+        return True
 
     async def __aenter__(self):
         self._playwright = await async_playwright().start()
         proxy_settings = {"server": f"http://{self.proxy_host}:{self.proxy_port}"} if self.enable_proxy else None
         if not self.enable_proxy:
-            log.warning("Proxy disabled for this run (ZAP not ready).")
+            self.log.warning("Proxy disabled for this run (ZAP not ready).")
 
         self._browser = await self._playwright.chromium.launch(
             headless=not self.headful,
@@ -61,14 +123,18 @@ class BrowserDriver:
         to_visit = [(start_url, 0)]  # (url, depth)
         base_domain = urlparse(start_url).netloc
 
-        log.info(f"Navigating: {start_url} (depth 0)")
+        self.log.info(f"Navigating: {start_url} (depth 0)")
         while to_visit and len(visited) < max_pages:
             url, depth = to_visit.pop(0)
             if url in visited or depth > max_depth:
                 continue
 
             try:
-                await self._page.goto(url, wait_until="networkidle")
+                reached = await self.navigate(url)
+                if not reached:
+                    self.log.warning(f"Failed to reach {url} - skipping")
+                    continue
+
                 visited.add(url)
 
                 if depth < max_depth:
@@ -83,210 +149,230 @@ class BrowserDriver:
                             if not self.enforce_same_origin or urlparse(normalized).netloc == base_domain:
                                 to_visit.append((normalized, depth + 1))
                                 if len(visited) < max_pages:
-                                    log.info(f"Navigating: {normalized} (depth {depth + 1})")
+                                    self.log.info(f"Navigating: {normalized} (depth {depth + 1})")
 
             except Exception as e:
-                log.warning(f"Failed to crawl {url}: {e}")
+                self.log.warning(f"Failed to crawl {url}: {e}")
                 continue
 
         return list(visited)
 
-    async def login(
-        self,
-        login_url: str,
-        username: Optional[str],
-        password: Optional[str],
-        user_selector: str,
-        pass_selector: str,
-        submit_selector: str,
-    ):
-        """Navigates to the login page and performs authentication using configurable selectors."""
-        if not username or not password:
-            log.warning("Username or password not provided, skipping login.")
-            return
+    async def list_interactables(self) -> List[Dict[str, Optional[str]]]:
+        """
+        Gather all interactable elements with their metadata.
+        Returns a list of dicts with selector, label, role, name, and placeholder.
+        """
+        # Check page readiness first
+        if not await self._ensure_ready():
+            self.log.warning("Page not ready for DOM operations. Skipping interactables discovery.")
+            return []
 
-        log.info(f"Attempting to log in as '{username}' at {login_url}")
-        await self._page.goto(login_url)
+        interactables = []
+        
+        # Base selectors for inputs and controls
+        selectors = '''
+            input:not([type="hidden"]),
+            textarea,
+            select,
+            button[type="submit"],
+            button[role="button"],
+            [role="button"],
+            [role="link"]
+        '''
         
         try:
-            log.info(f"Filling username with selector: '{user_selector}'")
-            await self._page.locator(user_selector).fill(username)
-
-            log.info(f"Filling password with selector: '{pass_selector}'")
-            await self._page.locator(pass_selector).fill(password)
-
-            log.info(f"Clicking submit with selector: '{submit_selector}'")
-            await self._page.locator(submit_selector).click()
-
-            await self._page.wait_for_load_state("networkidle", timeout=15000)
-            log.info("Login submitted. The browser is now in an authenticated state.")
-            
-            # Save session state after successful login
-            session_path = f"logs/user_session_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json"
-            await self.save_session_state(session_path)
-            log.info(f"Session state saved to {session_path}")
+            elements = await self._page.query_selector_all(selectors)
         except Exception as e:
-            log.error(f"Login failed: {e}")
-            # Optionally, take a screenshot on failure for debugging
-            screenshot_path = Path(f"logs/login_failure_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.png")
-            await self._page.screenshot(path=screenshot_path)
-            log.error(f"Screenshot of the failed login page saved to: {screenshot_path}")
+            self.log.warning(f"list_interactables skipped (ctx destroyed or nav in-flight): {e}")
+            return []
 
-    async def save_session_state(self, path: str):
-        """Saves the current browser context's state to a file."""
-        log.info(f"Saving session state to {path}")
-        await self._context.storage_state(path=path)
-
-    async def new_authenticated_context(self, state_path: str):
-        """Closes the current context and page, and creates a new one from a saved state."""
-        log.info(f"Loading session state from {state_path}")
-        await self._page.close()
-        await self._context.close()
-        self._context = await self._browser.new_context(storage_state=state_path, ignore_https_errors=True)
-        self._page = await self._context.new_page()
-
-    async def execute_interactive_fuzz(self, actions: list[PlaywrightAction]) -> bool:
-        """Executes a series of Playwright actions and listens for an alert dialog."""
-        alert_triggered = asyncio.Event()
-
-        def handle_dialog(dialog):
-            log.warning(f"XSS CONFIRMED: An alert dialog appeared with message: '{dialog.message}'")
-            alert_triggered.set()
-            asyncio.create_task(dialog.accept())
-
-        self._page.on("dialog", handle_dialog)
+        for element in elements:
+            try:
+                tag = await element.evaluate('(el) => el.tagName.toLowerCase()')
+                name = await element.get_attribute('name')
+                placeholder = await element.get_attribute('placeholder')
+                role = await element.get_attribute('role')
+                type_attr = await element.get_attribute('type')
+                
+                # Get visible label text
+                label = None
+                if name:
+                    label_el = await self._page.query_selector(f'label[for="{name}"]')
+                    if label_el:
+                        label = await label_el.text_content()
+                if not label:
+                    # Try getting button/link text
+                    label = await element.text_content()
+                    if label:
+                        label = label.strip()
+                
+                # Build canonical selector
+                selector = None
+                if name:
+                    selector = f'{tag}[name="{name}"]'
+                elif type_attr == "submit":
+                    selector = 'button[type="submit"]'
+                elif placeholder:
+                    selector = f'{tag}[placeholder="{placeholder}"]'
+                elif role == "button" and label and re.search(r'sign\s*in|log\s*in|submit', label, re.I):
+                    selector = f'{tag}[role="button"]'
+                
+                if selector:
+                    interactables.append({
+                        "selector": selector,
+                        "label": label,
+                        "role": role,
+                        "name": name,
+                        "placeholder": placeholder
+                    })
+                    
+            except Exception as e:
+                self.log.warning(f"Error extracting element metadata: {e}")
+                continue
         
-        log.info(f"Executing interactive fuzzing plan with {len(actions)} steps...")
+        return interactables
+
+    async def resolve_selector(self, selector: str, meta: Optional[Dict] = None) -> ElementHandle:
+        """Resolve a selector using multiple strategies."""
+        alias_map = {
+            "#username": '[name="username"], [name="user"], input[id="username"]',
+            "#email": '[name="email"], input[type="email"], input[id="email"]',
+            "#password": '[name="password"], input[type="password"], input[id="password"]',
+            "#login-button": 'button[type="submit"], button[id="login"], [role="button"]'
+        }
+        if selector in alias_map:
+            try:
+                loc = await self._page.wait_for_selector(alias_map[selector], state='visible', timeout=2000)
+                if loc:
+                    self.log.info(f"Alias resolved: {selector} → {alias_map[selector]}")
+                    return loc
+            except Exception as e:
+                self.log.warning(f"Alias resolution failed for {selector}: {e}")
+
         try:
-            for action in actions:
-                log.info(f"  - Action: {action.action}, Selector: {action.selector}, Payload: {action.payload}")
-                if action.action == "type":
-                    await self._page.locator(action.selector).fill(action.payload)
-                elif action.action == "click":
-                    await self._page.locator(action.selector).click()
-                elif action.action == "wait_for_selector":
-                    await self._page.wait_for_selector(action.selector, timeout=action.timeout)
-                elif action.action == "wait_for_event":
-                    if action.event == "alert":
+            # 1) Try exact CSS selector first
+            loc = await self._page.wait_for_selector(selector, state='visible', timeout=2000)
+            if loc:
+                return loc
+        except:
+            pass
+
+        # 2) Try fallback strategies if we have metadata
+        try:
+            meta = meta or {}
+            if n := meta.get("name"):
+                loc = await self._page.wait_for_selector(f'[name="{n}"]', state='visible', timeout=2000)
+                if loc:
+                    if selector not in self._fallback_used:
+                        self.log.info(f"Used name fallback for selector: {selector}")
+                        self._fallback_used.add(selector)
+                    return loc
+
+            if p := meta.get("placeholder"):
+                loc = await self._page.get_by_placeholder(p).element_handle()
+                if loc:
+                    if selector not in self._fallback_used:
+                        self.log.info(f"Used placeholder fallback for selector: {selector}")
+                        self._fallback_used.add(selector)
+                    return loc
+
+            if r := meta.get("role"):
+                loc = await self._page.get_by_role(r, name=meta.get("label") or meta.get("name") or None).element_handle()
+                if loc:
+                    if selector not in self._fallback_used:
+                        self.log.info(f"Used role fallback for selector: {selector}")
+                        self._fallback_used.add(selector)
+                    return loc
+
+            if l := meta.get("label"):
+                loc = await self._page.get_by_label(l).element_handle()
+                if loc:
+                    if selector not in self._fallback_used:
+                        self.log.info(f"Used label fallback for selector: {selector}")
+                        self._fallback_used.add(selector)
+                    return loc
+
+        except Exception as e:
+            self.log.warning(f"Fallback selector resolution failed for {selector}: {e}")
+
+        raise LookupError(f"Could not resolve selector: {selector}")
+
+    async def execute_semantic_test(self, test_case: Dict, interactables_meta: Dict) -> bool:
+        """Execute a semantic test case with robust selector handling."""
+        self.log.info(f"Executing semantic test: {test_case['description']}")
+        
+        try:
+            for action in test_case["actions"]:
+                try:
+                    selector = action["selector"]
+                    meta = interactables_meta.get(selector, {})
+                    
+                    # Resolve element with fallback strategies
+                    element = await self.resolve_selector(selector, meta)
+                    await element.wait_for_element_state("visible", timeout=self.selector_timeout_ms)
+                    
+                    if action["action"] == "type":
+                        value = action.get("value", "")[:256]  # Clamp value length
+                        
+                        # CRITICAL FIX: Check if the element is editable before trying to fill it
                         try:
-                            await asyncio.wait_for(alert_triggered.wait(), timeout=action.timeout / 1000.0)
-                            self._page.remove_listener("dialog", handle_dialog)
-                            return True # Vulnerability confirmed
-                        except asyncio.TimeoutError:
-                            log.info("Fuzzing action completed, but no alert dialog was triggered.")
-        except Exception as e:
-            log.error(f"Error during interactive fuzz execution: {e}")
-        
-        self._page.remove_listener("dialog", handle_dialog)
-        return False # No vulnerability confirmed
-
-    async def execute_visual_fuzz(self, actions: list) -> bool:
-        """
-        Executes a series of visual-based actions using coordinate targeting.
-        
-        Args:
-            actions: List of visual actions with target_box coordinates
-            
-        Returns:
-            True if a vulnerability was confirmed (alert dialog appeared)
-        """
-        alert_triggered = asyncio.Event()
-
-        def handle_dialog(dialog):
-            log.warning(f"XSS CONFIRMED: An alert dialog appeared with message: '{dialog.message}'")
-            alert_triggered.set()
-            asyncio.create_task(dialog.accept())
-
-        self._page.on("dialog", handle_dialog)
-        
-        log.info(f"Executing visual fuzzing plan with {len(actions)} actions...")
-        try:
-            for action in actions:
-                action_type = action.get("action")
-                target_box = action.get("target_box", [])
-                payload = action.get("payload", "")
-                description = action.get("description", "")
-                
-                if len(target_box) != 4:
-                    log.warning(f"Invalid target_box coordinates: {target_box}")
-                    continue
-                
-                x, y, w, h = target_box
-                center_x = x + w // 2
-                center_y = y + h // 2
-                
-                log.info(f"  - {action_type}: {description} at ({center_x}, {center_y})")
-                
-                if action_type == "click":
-                    await self._page.mouse.click(center_x, center_y)
-                    await self._page.wait_for_timeout(500)  # Small delay after click
-                    
-                elif action_type == "type":
-                    # Click first to focus the element
-                    await self._page.mouse.click(center_x, center_y)
-                    await self._page.wait_for_timeout(200)
-                    
-                    # Clear existing content and type payload
-                    await self._page.keyboard.press("Control+a")
-                    await self._page.keyboard.type(payload)
+                            is_editable = await element.is_editable()
+                            if not is_editable:
+                                self.log.warning(f"Selector '{action['selector']}' is not editable. Skipping 'type' action.")
+                                continue
+                        except Exception as e:
+                            self.log.warning(f"Could not check editability for selector '{action['selector']}': {e}. Skipping 'type' action.")
+                            continue
+                            
+                        await element.fill(value)
+                        
+                    elif action["action"] == "click":
+                        await element.click()
+                        
+                    elif action["action"] == "select":
+                        value = action.get("value", "")[:256]
+                        await element.select_option(value)
+                        
+                    elif action["action"] == "submit":
+                        await element.click()
+                        await self._page.wait_for_load_state("networkidle")
+                        
+                    # Wait briefly between actions
                     await self._page.wait_for_timeout(500)
                     
-                elif action_type == "wait":
-                    # Wait for potential alert dialog
-                    try:
-                        await asyncio.wait_for(alert_triggered.wait(), timeout=3.0)
-                        self._page.remove_listener("dialog", handle_dialog)
-                        return True  # Vulnerability confirmed
-                    except asyncio.TimeoutError:
-                        log.info("No alert dialog appeared after visual action")
+                except Exception as e:
+                    self.log.warning(f"Action failed: {e}")
+                    continue
+                    
+            # Check assertions
+            for assertion in test_case.get("assertions", []):
+                try:
+                    if assertion["type"] in {"contains_text", "not_contains_text"}:
+                        content = await self._page.content()
+                        text = assertion["value"]
+                        contains = text.lower() in content.lower()
                         
-        except Exception as e:
-            log.error(f"Error during visual fuzz execution: {e}")
-        
-        self._page.remove_listener("dialog", handle_dialog)
-        return False  # No vulnerability confirmed
-
-    async def execute_fuzz_test_case(self, test_case) -> bool:
-        """
-        Executes a single FuzzTestCase and checks for vulnerabilities.
-        
-        Args:
-            test_case: FuzzTestCase object containing actions to execute
-            
-        Returns:
-            True if a vulnerability was confirmed (alert dialog appeared)
-        """
-        alert_triggered = asyncio.Event()
-
-        def handle_dialog(dialog):
-            log.warning(f"VULNERABILITY CONFIRMED: An alert dialog appeared with message: '{dialog.message}'")
-            alert_triggered.set()
-            asyncio.create_task(dialog.accept())
-
-        self._page.on("dialog", handle_dialog)
-        
-        log.info(f"Executing test case: {test_case.description}")
-        try:
-            for action in test_case.actions:
-                log.info(f"  - Action: {action.action}, Selector: {action.selector}, Payload: {action.payload}")
-                
-                if action.action == "type":
-                    await self._page.locator(action.selector).fill(action.payload)
-                elif action.action == "click":
-                    await self._page.locator(action.selector).click()
-                elif action.action == "wait_for_selector":
-                    await self._page.wait_for_selector(action.selector, timeout=action.timeout)
-                elif action.action == "wait_for_event":
-                    if action.event == "alert":
-                        try:
-                            await asyncio.wait_for(alert_triggered.wait(), timeout=action.timeout / 1000.0)
-                            self._page.remove_listener("dialog", handle_dialog)
-                            return True  # Vulnerability confirmed
-                        except asyncio.TimeoutError:
-                            log.info("Test case completed, but no alert dialog was triggered.")
+                        if assertion["type"] == "contains_text" and not contains:
+                            return False
+                        if assertion["type"] == "not_contains_text" and contains:
+                            return False
+                            
+                    elif assertion["type"] == "status_ok":
+                        response = await self._page.reload()
+                        if not response or response.status >= 400:
+                            return False
+                            
+                    elif assertion["type"] == "navigated":
+                        # Check we're not on the same URL
+                        if await self._page.url() == test_case.get("start_url"):
+                            return False
+                            
+                except Exception as e:
+                    self.log.warning(f"Assertion failed: {e}")
+                    continue
+                    
+            return True
                             
         except Exception as e:
-            log.error(f"Error during test case execution: {e}")
-        
-        self._page.remove_listener("dialog", handle_dialog)
-        return False  # No vulnerability confirmed
+            self.log.error(f"Test case execution failed: {e}")
+            return False

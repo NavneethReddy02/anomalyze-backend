@@ -3,6 +3,7 @@ import subprocess
 import json
 import shutil
 from pathlib import Path
+from typing import List, Optional
 
 log = logging.getLogger("nuclei")
 
@@ -19,25 +20,34 @@ class NucleiRunner:
         """Runs the command to update Nuclei templates to the latest version."""
         log.info("Checking for Nuclei template updates...")
         try:
-            # Use -ut flag for silent update
-            subprocess.run(["nuclei", "-ut"], capture_output=True, text=True, check=True, timeout=300)
+            # Use -ut flag for silent update with shorter timeout
+            # First try a quick check to see if templates exist
+            result = subprocess.run(["nuclei", "-version"], capture_output=True, text=True, timeout=10)
+            if result.returncode != 0:
+                log.warning("Nuclei version check failed, skipping template update")
+                return
+                
+            # Try to update templates with a reasonable timeout
+            subprocess.run(["nuclei", "-ut"], capture_output=True, text=True, check=True, timeout=60)
             log.info("Nuclei templates are up to date.")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            log.warning(f"Could not update Nuclei templates: {e.stderr or e}")
+        except subprocess.TimeoutExpired:
+            log.warning("Nuclei template update timed out after 60 seconds. Continuing with existing templates.")
+        except (subprocess.CalledProcessError) as e:
+            log.warning(f"Could not update Nuclei templates: {e.stderr or e}. Continuing with existing templates.")
         except FileNotFoundError:
             log.error("The 'nuclei' command was not found. Please ensure it is installed and in your system's PATH.")
         except Exception as e:
-            log.error(f"An unexpected error occurred during Nuclei template update: {e}")
+            log.warning(f"An unexpected error occurred during Nuclei template update: {e}. Continuing with existing templates.")
 
     def run(
         self, 
         target: str, 
-        technologies: list[str] = None,
+        technologies: Optional[List[str]] = None,
         concurrency: int = 50,
         rate_limit: int = 150,
         severity: str = "high,critical",
         templates_dir: str = "templates"
-    ) -> list[dict]:
+    ) -> List[dict]:
         """Runs a highly configurable and targeted Nuclei scan."""
         if not self.is_installed:
             log.warning("Skipping Nuclei scan because the tool is not installed.")
